@@ -5,6 +5,7 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { gesture, photos, bus, nextPhotoId } from "./store.js";
+import { isLowPower } from "./perf.js";
 
 console.log("✅ main.js loaded (螺旋发光粒子版)");
 
@@ -166,7 +167,8 @@ function spiralTreePoint(i, total) {
 /* ============================================================
    三、发光粒子系统（GPU 插值，丝滑）
    ============================================================ */
-const PARTICLE_COUNT = 28000;
+// 加法混合粒子的开销主要在填充率：低端设备降到 12000，观感损失很小
+const PARTICLE_COUNT = isLowPower ? 12000 : 28000;
 
 const VERT = `
   attribute vec3 aTree;
@@ -259,7 +261,7 @@ function buildTreeParticles() {
   treeUniforms = {
     uSpread: { value: 0 },
     uTime: { value: 0 },
-    uDpr: { value: Math.min(window.devicePixelRatio || 1, 2) },
+    uDpr: { value: curRatio },
     uFade: { value: 1 },
   };
   const mat = new THREE.ShaderMaterial({
@@ -281,7 +283,7 @@ function buildGroundRings() {
   const radii = [2.6, 3.4, 4.3, 5.4];
   const glowTex = radialTexture("rgba(255,255,255,0.95)", "rgba(150,210,255,0.35)", "rgba(120,170,255,0)");
   radii.forEach((radius, ri) => {
-    const count = 900 + ri * 250;
+    const count = isLowPower ? 400 + ri * 120 : 900 + ri * 250;
     const pos = new Float32Array(count * 3);
     const sizes = new Float32Array(count);
     for (let i = 0; i < count; i++) {
@@ -312,7 +314,8 @@ function buildGroundRings() {
 function buildTopHeart() {
   heartGroup = new THREE.Group();
   const pts = [];
-  for (let i = 0; i < 1400; i++) {
+  const HEART_N = isLowPower ? 700 : 1400;
+  for (let i = 0; i < HEART_N; i++) {
     const t = Math.random() * Math.PI * 2;
     const x = 16 * Math.pow(Math.sin(t), 3);
     const y = 13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t);
@@ -350,7 +353,7 @@ function buildTopHeart() {
 }
 
 function buildStars() {
-  const N = 1600;
+  const N = isLowPower ? 900 : 1600;
   const pos = new Float32Array(N * 3), col = new Float32Array(N * 3);
   const warm = new THREE.Color(0xffd9b8), cool = new THREE.Color(0xbfe0ff), white = new THREE.Color(0xffffff);
   for (let i = 0; i < N; i++) {
@@ -504,10 +507,29 @@ function updatePhotos(time, fade = 1) {
   }
 }
 
+// —— 自适应分辨率：实测 FPS 偏低时降渲染倍率，帧率富余时再缓慢回升 ——
+let curRatio = Math.min(window.devicePixelRatio || 1, 2);
+let maxRatio = curRatio;
+let minRatio = 0.85;
+let perfFps = 60, perfLastCheck = 0;
+function setRatio(r) {
+  curRatio = r;
+  renderer.setPixelRatio(r);
+  if (treeUniforms) treeUniforms.uDpr.value = r;
+}
+
 function animate() {
   requestAnimationFrame(animate);
-  const dt = Math.min(clock.getDelta(), 0.05);
+  const rawDt = clock.getDelta();
+  const dt = Math.min(rawDt, 0.05);
   const time = clock.getElapsedTime();
+
+  perfFps = perfFps * 0.9 + (1 / Math.max(rawDt, 1e-4)) * 0.1;
+  if (time - perfLastCheck > 1.6) {
+    perfLastCheck = time;
+    if (perfFps < 42 && curRatio > minRatio + 1e-3) setRatio(Math.max(minRatio, curRatio - 0.25));
+    else if (perfFps > 57 && curRatio < maxRatio - 1e-3) setRatio(Math.min(maxRatio, curRatio + 0.15));
+  }
 
   // 手势 → 形态
   let target = smoothstep(0.16, 0.82, gesture.openness);
@@ -562,8 +584,13 @@ export function bootScene() {
   booted = true;
 
   const canvas = document.getElementById("scene-canvas");
-  renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false, powerPreference: "high-performance" });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  const dpr = window.devicePixelRatio || 1;
+  // 低端设备：关 MSAA（高 DPR 下肉眼难辨），压低初始与上限渲染倍率
+  maxRatio = Math.min(dpr, isLowPower ? 1.5 : 2);
+  curRatio = Math.min(dpr, isLowPower ? 1.1 : 2);
+  minRatio = isLowPower ? 0.7 : 0.85;
+  renderer = new THREE.WebGLRenderer({ canvas, antialias: !isLowPower, alpha: false, powerPreference: "high-performance" });
+  renderer.setPixelRatio(curRatio);
   renderer.setSize(window.innerWidth, window.innerHeight, false);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -603,7 +630,7 @@ export function bootScene() {
     camera.aspect = window.innerWidth / window.innerHeight;
     camera.updateProjectionMatrix();
     renderer.setSize(window.innerWidth, window.innerHeight, false);
-    if (treeUniforms) treeUniforms.uDpr.value = Math.min(window.devicePixelRatio || 1, 2);
+    if (treeUniforms) treeUniforms.uDpr.value = curRatio;
   });
 
   animate();

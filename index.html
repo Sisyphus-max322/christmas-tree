@@ -4,6 +4,20 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <meta name="theme-color" content="#030b08">
+<script>
+  // 低端设备降档标记：必须在首帧渲染前设置，让 .low-power 样式立即生效（详见 perf.js）
+  (function () {
+    var ua = navigator.userAgent;
+    var touch = ("ontouchstart" in window) || navigator.maxTouchPoints > 0;
+    var mobile = /Android|iPhone|iPad|iPod|Mobile|Mobi/i.test(ua);
+    var small = Math.min(screen.width, screen.height) < 820;
+    var weak = (navigator.hardwareConcurrency || 8) <= 4;
+    if ((mobile && (small || weak)) || (touch && weak && small)) {
+      window.__XMAS_LOW_POWER__ = true;
+      document.documentElement.className += " low-power";
+    }
+  })();
+</script>
 <title>A Christmas Wish · 圣诞的心愿</title>
 <link rel="manifest" href="./manifest.json">
 <link rel="icon" type="image/png" href="./icons/icon-192.png">

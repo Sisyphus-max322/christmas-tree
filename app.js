@@ -5,6 +5,7 @@ import { bootScene, addPhoto, removePhoto, getScreenPhotos, highlightPhoto, puls
 import { HandLandmarker, FilesetResolver } from "./vendor/mediapipe/vision_bundle.mjs";
 import { gesture, photos, bus } from "./store.js";
 import { recognize, applyTakeover, updateTrainer, initTrainer, showTrainer, resetRecognition, setPreviewMode, togglePreviewMode, config as learnConfig } from "./gesture-learn.js";
+import { isLowPower, DETECT_MIN_INTERVAL } from "./perf.js";
 
 console.log("✅ app.js loaded");
 
@@ -648,7 +649,7 @@ function drawOverlay(landmarksList) {
 }
 
 function resizeTrail() {
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const dpr = isLowPower ? 1 : Math.min(window.devicePixelRatio || 1, 2);
   els.trail.width = Math.floor(window.innerWidth * dpr);
   els.trail.height = Math.floor(window.innerHeight * dpr);
   els.trail.style.width = window.innerWidth + "px";
@@ -659,7 +660,21 @@ window.addEventListener("resize", resizeTrail);
 resizeTrail();
 
 // 全屏视觉：手掌轨迹 + 手部骨架 + 食指指尖准星（镜像坐标，与用户视角一致）
+let trailClean = true;   // 画布已干净时不再每帧全屏 clearRect（空转时开销很大）
+function trailHasContent() {
+  const path = gesture.palmPath;
+  if (path.length >= 3 && (now() - path[path.length - 1].t) < 1600) return true;
+  if (currentLandmarks.length) return true;
+  return false;
+}
 function drawTrail() {
+  if (!trailHasContent()) {
+    if (trailClean) return;
+    trailCtx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+    trailClean = true;
+    return;
+  }
+  trailClean = false;
   const W = window.innerWidth, H = window.innerHeight;
   trailCtx.clearRect(0, 0, W, H);
 
@@ -1227,10 +1242,15 @@ function startLoop() {
   if (loopRunning) return;
   loopRunning = true;
 
+  let lastDetectTs = -1e9;
   function frame(t) {
     requestAnimationFrame(frame);
     if (!stream || !handLandmarker || els.webcam.readyState < 2) return;
+    // 轨迹/准星绘制保持每帧（便宜）；模型检测按 DETECT_MIN_INTERVAL 降频（昂贵）
+    drawTrail();
+    if (t - lastDetectTs < DETECT_MIN_INTERVAL) return;
     if (els.webcam.currentTime === lastVideoTime) return;
+    lastDetectTs = t;
     lastVideoTime = els.webcam.currentTime;
 
     let results;
@@ -1249,7 +1269,6 @@ function startLoop() {
     applyTakeover();
 
     drawOverlay(landmarks);
-    drawTrail();
     updateHUD();
     watchOkPulse();
     updateTrainer(t);

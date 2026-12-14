@@ -109,6 +109,9 @@ svg {
   animation: grainShift 0.7s steps(2) infinite;
 }
 
+/* 低端设备：整屏 soft-light 混合的颗粒层每帧都要全屏重新合成，开销巨大，直接关闭 */
+.low-power .grain { display: none; }
+
 .vignette {
   position: absolute;
   inset: 0;
