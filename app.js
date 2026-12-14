@@ -302,15 +302,18 @@ function setStatus(text, kind = "") {
   els.loadStatus.classList.toggle("is-error", kind === "error");
 }
 
-/* ---- 模型下载源：部署在 GitHub Pages 时大文件在国内易停滞，优先 jsDelivr 镜像 ---- */
+/* ---- 模型下载源：国内直连 github.io 常卡死，按实测速度排多线路自动切换 ---- */
 const MODEL_MIRROR = "https://cdn.jsdelivr.net/gh/Sisyphus-max322/christmas-tree@main";
+const GH_PROXY = "https://gh-proxy.com/https://github.com/Sisyphus-max322/christmas-tree/raw/main";
 const ON_GH_PAGES = /\.github\.io$/i.test(location.hostname);
 const WASM_LOCAL = "./vendor/mediapipe/wasm";
 const MODEL_LOCAL = "./hand_landmarker.task";
-const WASM_PRIMARY = ON_GH_PAGES ? MODEL_MIRROR + "/vendor/mediapipe/wasm" : WASM_LOCAL;
-const WASM_FALLBACK = ON_GH_PAGES ? WASM_LOCAL : MODEL_MIRROR + "/vendor/mediapipe/wasm";
-const MODEL_PRIMARY = ON_GH_PAGES ? MODEL_MIRROR + "/hand_landmarker.task" : MODEL_LOCAL;
-const MODEL_FALLBACK = ON_GH_PAGES ? MODEL_LOCAL : MODEL_MIRROR + "/hand_landmarker.task";
+const WASM_SOURCES = ON_GH_PAGES
+  ? [GH_PROXY + "/vendor/mediapipe/wasm", MODEL_MIRROR + "/vendor/mediapipe/wasm", WASM_LOCAL]
+  : [WASM_LOCAL, GH_PROXY + "/vendor/mediapipe/wasm", MODEL_MIRROR + "/vendor/mediapipe/wasm"];
+const MODEL_SOURCES = ON_GH_PAGES
+  ? [GH_PROXY + "/hand_landmarker.task", MODEL_MIRROR + "/hand_landmarker.task", MODEL_LOCAL]
+  : [MODEL_LOCAL, GH_PROXY + "/hand_landmarker.task", MODEL_MIRROR + "/hand_landmarker.task"];
 
 /** 给任意 Promise 加硬超时：某些设备/网络下任务会无报错挂死，不能无限等 */
 function withTimeout(p, ms, label) {
@@ -321,12 +324,13 @@ function withTimeout(p, ms, label) {
   ]).finally(() => clearTimeout(timer));
 }
 
-/** 带「停滞超时」的下载：数据持续流动就不打断；连续 stallMs 无进展立即中止换源 */
-async function downloadWithStallTimeout(url, stallMs, onProgress) {
+/** 带「停滞超时 + 最低速度」的下载：完全卡死或匀速过慢（被限流）都会中止换源 */
+async function downloadWithStallTimeout(url, stallMs, minBps, onProgress) {
   const ctl = new AbortController();
   let timer = null;
   const bump = () => { clearTimeout(timer); timer = setTimeout(() => ctl.abort(), stallMs); };
   bump();
+  const t0 = performance.now();
   try {
     const res = await fetch(url, { signal: ctl.signal });
     if (!res.ok) throw new Error("HTTP " + res.status);
@@ -341,6 +345,9 @@ async function downloadWithStallTimeout(url, stallMs, onProgress) {
       if (step.done) break;
       chunks.push(step.value);
       got += step.value.length;
+      // 6 秒后平均速度仍低于 minBps 说明线路被限流，尽早放弃换下一条
+      const el = (performance.now() - t0) / 1000;
+      if (el > 6 && got / el < minBps) throw new Error("线路过慢 " + Math.round(got / el) + "B/s: " + url);
       if (onProgress) onProgress(got, total);
     }
     const buf = new Uint8Array(got);
@@ -363,32 +370,35 @@ async function loadHandModel() {
     minTrackingConfidence: 0.5,
   });
   try {
-    // 1) WASM 引擎：github.io 大文件在国内易卡死，部署在 Pages 上时优先走国内可达的 jsDelivr 镜像
-    let wasmBase;
-    try {
-      wasmBase = WASM_PRIMARY;
-      var vision = await withTimeout(FilesetResolver.forVisionTasks(wasmBase), 15000, "WASM 引擎");
-    } catch (e) {
-      console.warn("主源 WASM 加载超时/失败，切换备用源", e);
-      setStatus("引擎下载慢，切换线路…");
-      wasmBase = WASM_FALLBACK;
-      vision = await withTimeout(FilesetResolver.forVisionTasks(wasmBase), 25000, "WASM 引擎(备)");
-    }
+    // 1)+2) WASM 引擎与手势模型并行下载；每条线路死/慢都自动跳下一条
+    const modelDl = (async () => {
+      setStatus("正在下载手势模型…");
+      for (let i = 0; i < MODEL_SOURCES.length; i++) {
+        try {
+          return await downloadWithStallTimeout(MODEL_SOURCES[i], 12000, 60000, (got, total) => {
+            setStatus(`正在下载手势模型 ${Math.round((got / total) * 100)}%（${(total / 1048576).toFixed(1)}MB）…`);
+          });
+        } catch (e) {
+          console.warn("模型线路不可用，切换:", MODEL_SOURCES[i], e);
+          if (i < MODEL_SOURCES.length - 1) setStatus("当前线路慢，切换中…");
+        }
+      }
+      throw new Error("所有模型下载源均失败");
+    })();
 
-    // 2) 手势模型（约 7.8MB）：自行下载以显示进度；卡住 12 秒无进展即换源
-    setStatus("正在下载手势模型…");
-    let modelBytes;
-    try {
-      modelBytes = await downloadWithStallTimeout(MODEL_PRIMARY, 12000, (got, total) => {
-        setStatus(`正在下载手势模型 ${Math.round((got / total) * 100)}%（${(total / 1048576).toFixed(1)}MB）…`);
-      });
-    } catch (e) {
-      console.warn("主源模型下载停滞，切换备用源", e);
-      setStatus("下载慢，切换线路…");
-      modelBytes = await downloadWithStallTimeout(MODEL_FALLBACK, 15000, (got, total) => {
-        setStatus(`备用线路下载手势模型 ${Math.round((got / total) * 100)}%…`);
-      });
+    let wasmBase = null, vision = null;
+    for (const base of WASM_SOURCES) {
+      try {
+        vision = await withTimeout(FilesetResolver.forVisionTasks(base), 14000, "WASM 引擎");
+        wasmBase = base;
+        break;
+      } catch (e) {
+        console.warn("WASM 线路不可用，切换:", base, e);
+        setStatus("引擎线路慢，切换中…");
+      }
     }
+    if (!vision) throw new Error("所有 WASM 源均失败");
+    const modelBytes = await modelDl;
 
     // 3) 推理初始化：GPU 优先但限 12 秒（部分设备会无报错挂死），超时/失败回退 CPU
     setStatus("正在初始化手势推理…");
