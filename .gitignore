@@ -38,6 +38,14 @@ npm-debug.log*
 # ===== 本地工作区数据 =====
 .workbuddy/
 
+# ===== 本地 HTTPS 自签名证书（含私钥，绝不上传） =====
+certs/
+*.pfx
+*.p12
+
+# ===== 本机专用启动脚本（含本机路径，不上传） =====
+start-local.bat
+
 # ===== 训练数据备份（含个人手势样本，默认不提交） =====
 *xmas-gesture*.json
 *gesture-data*.json

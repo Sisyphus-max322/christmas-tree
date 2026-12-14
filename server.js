@@ -1,8 +1,12 @@
 const http = require("http");
+const https = require("https");
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 
 const PORT = 5173;
+const HTTPS_PORT = 5174;
+const PFX_PASSPHRASE = "christmas-tree-local";
 const ROOT = __dirname;
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -49,7 +53,7 @@ function scanRootPhotos() {
   return out;
 }
 
-const server = http.createServer((req, res) => {
+const handler = (req, res) => {
   // 统一解码 URL（支持中文文件名），去掉查询串
   let urlPath;
   try { urlPath = decodeURIComponent((req.url || "/").split("?")[0]); }
@@ -82,10 +86,46 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { "Content-Type": ctype });
     res.end(data);
   });
-});
+};
 
-server.listen(PORT, () => {
+/** 本机局域网 IPv4 地址（手机同 WiFi 访问用） */
+function lanAddresses() {
+  const out = [];
+  for (const list of Object.values(os.networkInterfaces())) {
+    for (const it of list || []) {
+      if (it.family === "IPv4" && !it.internal) out.push(it.address);
+    }
+  }
+  return out;
+}
+
+const server = http.createServer(handler);
+
+server.listen(PORT, "0.0.0.0", () => {
   console.log(`✅ Server running at http://127.0.0.1:${PORT}`);
+  for (const ip of lanAddresses()) {
+    console.log(`📱 手机访问（同一 WiFi）: http://${ip}:${PORT}`);
+  }
   const n = scanRootPhotos().length;
   console.log(`🖼️  根目录检测到 ${n} 张图片，将自动挂到树上`);
+
+  // HTTPS：手机浏览器只在安全上下文（https 或 localhost）开放摄像头，
+  // 因此局域网手机要用手势功能必须走这里（自签名证书，浏览器信任一次即可）
+  const pfx = path.join(ROOT, "certs", "server.pfx");
+  if (fs.existsSync(pfx)) {
+    try {
+      const opts = { pfx: fs.readFileSync(pfx), passphrase: PFX_PASSPHRASE };
+      https.createServer(opts, handler).listen(HTTPS_PORT, "0.0.0.0", () => {
+        console.log(`🔒 HTTPS running at https://127.0.0.1:${HTTPS_PORT}`);
+        for (const ip of lanAddresses()) {
+          console.log(`📱 手机手势版（推荐）: https://${ip}:${HTTPS_PORT}`);
+        }
+        console.log("   （自签名证书：浏览器提示不安全时选「高级 → 继续访问」）");
+      });
+    } catch (e) {
+      console.error("⚠️ HTTPS 启动失败:", e.message);
+    }
+  } else {
+    console.log("ℹ️ 未找到 certs/server.pfx，跳过 HTTPS（手机摄像头手势将不可用）");
+  }
 });
