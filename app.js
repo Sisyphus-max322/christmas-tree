@@ -74,9 +74,8 @@ const els = {
 
 /* --------------------- 状态 --------------------- */
 let handLandmarker = null;
-let modelResolve;
-const modelReady = new Promise((res) => { modelResolve = res; });
 let modelOk = false;
+let modelPromise = null;   // 当前模型加载任务；失败后重置以允许重试
 let stream = null;
 let loopRunning = false;
 let lastVideoTime = -1;
@@ -303,10 +302,60 @@ function setStatus(text, kind = "") {
   els.loadStatus.classList.toggle("is-error", kind === "error");
 }
 
+/* ---- 模型下载源：部署在 GitHub Pages 时大文件在国内易停滞，优先 jsDelivr 镜像 ---- */
+const MODEL_MIRROR = "https://cdn.jsdelivr.net/gh/Sisyphus-max322/christmas-tree@main";
+const ON_GH_PAGES = /\.github\.io$/i.test(location.hostname);
+const WASM_LOCAL = "./vendor/mediapipe/wasm";
+const MODEL_LOCAL = "./hand_landmarker.task";
+const WASM_PRIMARY = ON_GH_PAGES ? MODEL_MIRROR + "/vendor/mediapipe/wasm" : WASM_LOCAL;
+const WASM_FALLBACK = ON_GH_PAGES ? WASM_LOCAL : MODEL_MIRROR + "/vendor/mediapipe/wasm";
+const MODEL_PRIMARY = ON_GH_PAGES ? MODEL_MIRROR + "/hand_landmarker.task" : MODEL_LOCAL;
+const MODEL_FALLBACK = ON_GH_PAGES ? MODEL_LOCAL : MODEL_MIRROR + "/hand_landmarker.task";
+
+/** 给任意 Promise 加硬超时：某些设备/网络下任务会无报错挂死，不能无限等 */
+function withTimeout(p, ms, label) {
+  let timer;
+  return Promise.race([
+    p,
+    new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(label + " 超时(" + ms + "ms)")), ms); }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+/** 带「停滞超时」的下载：数据持续流动就不打断；连续 stallMs 无进展立即中止换源 */
+async function downloadWithStallTimeout(url, stallMs, onProgress) {
+  const ctl = new AbortController();
+  let timer = null;
+  const bump = () => { clearTimeout(timer); timer = setTimeout(() => ctl.abort(), stallMs); };
+  bump();
+  try {
+    const res = await fetch(url, { signal: ctl.signal });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const total = Number(res.headers.get("content-length")) || 0;
+    if (!res.body || !total) return new Uint8Array(await res.arrayBuffer());
+    const reader = res.body.getReader();
+    const chunks = [];
+    let got = 0;
+    for (;;) {
+      bump();
+      const step = await reader.read();
+      if (step.done) break;
+      chunks.push(step.value);
+      got += step.value.length;
+      if (onProgress) onProgress(got, total);
+    }
+    const buf = new Uint8Array(got);
+    let off = 0;
+    for (const c of chunks) { buf.set(c, off); off += c.length; }
+    return buf;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function loadHandModel() {
-  setStatus("正在准备手势识别…");
-  const opts = (delegate) => ({
-    baseOptions: { modelAssetPath: "./hand_landmarker.task", delegate },
+  setStatus("正在加载识别引擎…");
+  const opts = (delegate, buffer) => ({
+    baseOptions: { modelAssetBuffer: buffer, delegate },
     numHands: 2,
     runningMode: "VIDEO",
     minHandDetectionConfidence: 0.55,
@@ -314,28 +363,66 @@ async function loadHandModel() {
     minTrackingConfidence: 0.5,
   });
   try {
-    // 本地 WASM 目录；自动探测 SIMD 支持并加载对应文件
-    const vision = await FilesetResolver.forVisionTasks("./vendor/mediapipe/wasm");
+    // 1) WASM 引擎：github.io 大文件在国内易卡死，部署在 Pages 上时优先走国内可达的 jsDelivr 镜像
+    let wasmBase;
     try {
-      handLandmarker = await HandLandmarker.createFromOptions(vision, opts("GPU"));
+      wasmBase = WASM_PRIMARY;
+      var vision = await withTimeout(FilesetResolver.forVisionTasks(wasmBase), 15000, "WASM 引擎");
     } catch (e) {
-      console.warn("GPU 推理不可用，回退 CPU", e);
-      // GPU 失败后需要重新获取 wasm 文件集，否则 GPU 上下文可能已污染
-      const visionCpu = await FilesetResolver.forVisionTasks("./vendor/mediapipe/wasm");
-      handLandmarker = await HandLandmarker.createFromOptions(visionCpu, opts("CPU"));
+      console.warn("主源 WASM 加载超时/失败，切换备用源", e);
+      setStatus("引擎下载慢，切换线路…");
+      wasmBase = WASM_FALLBACK;
+      vision = await withTimeout(FilesetResolver.forVisionTasks(wasmBase), 25000, "WASM 引擎(备)");
+    }
+
+    // 2) 手势模型（约 7.8MB）：自行下载以显示进度；卡住 12 秒无进展即换源
+    setStatus("正在下载手势模型…");
+    let modelBytes;
+    try {
+      modelBytes = await downloadWithStallTimeout(MODEL_PRIMARY, 12000, (got, total) => {
+        setStatus(`正在下载手势模型 ${Math.round((got / total) * 100)}%（${(total / 1048576).toFixed(1)}MB）…`);
+      });
+    } catch (e) {
+      console.warn("主源模型下载停滞，切换备用源", e);
+      setStatus("下载慢，切换线路…");
+      modelBytes = await downloadWithStallTimeout(MODEL_FALLBACK, 15000, (got, total) => {
+        setStatus(`备用线路下载手势模型 ${Math.round((got / total) * 100)}%…`);
+      });
+    }
+
+    // 3) 推理初始化：GPU 优先但限 12 秒（部分设备会无报错挂死），超时/失败回退 CPU
+    setStatus("正在初始化手势推理…");
+    try {
+      handLandmarker = await withTimeout(HandLandmarker.createFromOptions(vision, opts("GPU", modelBytes)), 12000, "GPU 初始化");
+    } catch (e) {
+      console.warn("GPU 推理不可用/超时，回退 CPU", e);
+      // GPU 失败后重新获取 wasm 文件集，避免 GPU 上下文污染
+      const visionCpu = await withTimeout(FilesetResolver.forVisionTasks(wasmBase), 15000, "WASM 重取");
+      handLandmarker = await withTimeout(HandLandmarker.createFromOptions(visionCpu, opts("CPU", modelBytes)), 20000, "CPU 初始化");
     }
     modelOk = true;
     setStatus("手势识别已就绪 · 点击开启摄像头", "ready");
+    return true;
   } catch (err) {
     console.error("手势模型加载失败", err);
     modelOk = false;
-    setStatus("手势模型加载失败 · 请刷新重试或使用漫游模式", "error");
-    showToast("手势模型加载失败，请刷新页面重试", 4500);
-  } finally {
-    modelResolve?.(modelOk);
+    handLandmarker = null;
+    setStatus("手势模型加载失败 · 再点一次摄像头按钮重试，或先用漫游模式", "error");
+    showToast("手势模型加载失败，再点一次摄像头按钮可重试", 4500);
+    return false;
   }
 }
-loadHandModel();
+
+function ensureModelLoad() {
+  if (!modelPromise) {
+    modelPromise = loadHandModel().then((ok) => {
+      if (!ok) modelPromise = null;   // 失败后允许下次点击重试
+      return ok;
+    });
+  }
+  return modelPromise;
+}
+ensureModelLoad();
 
 /* ============================================================
    三、手势分类
@@ -1160,7 +1247,7 @@ async function startCamera() {
   if (!handLandmarker) {
     els.startLabel.textContent = "模型加载中…";
     setStatus("手势模型加载中，请稍候…");
-    const ok = await modelReady;
+    const ok = await ensureModelLoad();
     if (!ok || !handLandmarker) {
       els.startLabel.textContent = "开启摄像头";
       showToast("手势模型加载失败，请刷新页面重试", 4500);
