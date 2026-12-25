@@ -76,6 +76,8 @@ const els = {
 let handLandmarker = null;
 let modelOk = false;
 let modelPromise = null;   // 当前模型加载任务；失败后重置以允许重试
+let activeDelegate = "?";  // 实际使用的推理后端（GPU/CPU）
+let perfStatsText = "";    // 摄像头帧率/检测耗时实时统计（显示在摄像头面板）
 let stream = null;
 let loopRunning = false;
 let lastVideoTime = -1;
@@ -404,11 +406,13 @@ async function loadHandModel() {
     setStatus("正在初始化手势推理…");
     try {
       handLandmarker = await withTimeout(HandLandmarker.createFromOptions(vision, opts("GPU", modelBytes)), 12000, "GPU 初始化");
+      activeDelegate = "GPU";
     } catch (e) {
       console.warn("GPU 推理不可用/超时，回退 CPU", e);
       // GPU 失败后重新获取 wasm 文件集，避免 GPU 上下文污染
       const visionCpu = await withTimeout(FilesetResolver.forVisionTasks(wasmBase), 15000, "WASM 重取");
       handLandmarker = await withTimeout(HandLandmarker.createFromOptions(visionCpu, opts("CPU", modelBytes)), 20000, "CPU 初始化");
+      activeDelegate = "CPU";
     }
     modelOk = true;
     setStatus("手势识别已就绪 · 点击开启摄像头", "ready");
@@ -912,6 +916,7 @@ function updateHUD() {
   });
 
   els.handCount.textContent = gesture.handCount + " / 2";
+  if (perfStatsText) els.handCount.textContent += " · " + perfStatsText;
   els.cameraPanel.classList.toggle("is-tracking", gesture.handPresent);
   els.videoPlaceholder.style.opacity = gesture.handPresent ? "0" : "1";
 }
@@ -1268,7 +1273,8 @@ async function startCamera() {
   els.startLabel.textContent = "正在开启…";
   try {
     stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
+      // 请求稳定帧率：暗光下摄像头会自动降帧（5~10fps），手势识别就会显得非常卡
+      video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30, min: 15 } },
       audio: false,
     });
     els.webcam.srcObject = stream;
@@ -1340,22 +1346,48 @@ function startLoop() {
   loopRunning = true;
 
   let lastDetectTs = -1e9;
+  // —— 性能自诊断：摄像头帧率 / 检测耗时 / 自适应降频 / 低帧率提醒 ——
+  let detectMsEma = 20, detInterval = DETECT_MIN_INTERVAL;
+  let newFrames = 0, detCount = 0, statSince = performance.now(), camFps = 0;
+  let lowFpsSince = 0, lowFpsWarned = false;
   function frame(t) {
     requestAnimationFrame(frame);
     if (!stream || !handLandmarker || els.webcam.readyState < 2) return;
-    // 轨迹/准星绘制保持每帧（便宜）；模型检测按 DETECT_MIN_INTERVAL 降频（昂贵）
+    // 轨迹/准星绘制保持每帧（便宜）；模型检测按自适应间隔降频（昂贵）
     drawTrail();
-    if (t - lastDetectTs < DETECT_MIN_INTERVAL) return;
+    if (els.webcam.currentTime !== lastVideoTime) newFrames++;
+    if (t - lastDetectTs < detInterval) return;
     if (els.webcam.currentTime === lastVideoTime) return;
     lastDetectTs = t;
     lastVideoTime = els.webcam.currentTime;
 
     let results;
+    const t0 = performance.now();
     try {
       results = handLandmarker.detectForVideo(els.webcam, t);
     } catch (e) {
       console.error("detectForVideo", e);
       return;
+    }
+    const ms = performance.now() - t0;
+    detectMsEma = detectMsEma * 0.8 + ms * 0.2;
+    // 检测太耗时就自动拉大间隔：占用主线程 ≤60%，上限 120ms，保证页面不卡死
+    detInterval = clamp(detectMsEma * 1.6, DETECT_MIN_INTERVAL, 120);
+    detCount++;
+    const nowP = performance.now();
+    if (nowP - statSince >= 1000) {
+      camFps = Math.round((newFrames * 1000) / (nowP - statSince));
+      const detFps = Math.round((detCount * 1000) / (nowP - statSince));
+      newFrames = 0; detCount = 0; statSince = nowP;
+      perfStatsText = `cam${camFps} · det${detFps} · ${Math.round(detectMsEma)}ms · ${activeDelegate}`;
+      // 摄像头帧率过低是"识别卡"的最常见根因：暗光降帧 / 摄像头被别的程序占用
+      if (camFps > 0 && camFps < 12) {
+        if (!lowFpsSince) lowFpsSince = nowP;
+        else if (!lowFpsWarned && nowP - lowFpsSince > 4000) {
+          lowFpsWarned = true;
+          showToast(`摄像头帧率仅 ${camFps}fps：开灯补光或关掉占用摄像头的程序（微信视频等），识别会明显变跟手`, 5600);
+        }
+      } else { lowFpsSince = 0; }
     }
 
     const landmarks = updateGesture(results);
